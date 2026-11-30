@@ -298,6 +298,8 @@ interface Room {
   };
   /** Last time the host changed `queueIndex` or `songId` (for guest race / tie-break). */
   lastHostTrackChangeAt?: number;
+  /** `playbackSeq` of that change: a guest payload based on an older seq has not seen it. */
+  lastHostTrackChangeSeq?: number;
 }
 
 const rooms = new Map<string, Room>();
@@ -754,36 +756,33 @@ io.on('connection', (socket: Socket) => {
     const incoming = (data.state || {}) as Record<string, unknown>;
     const prev = room.playbackState;
 
-    // Shared control: right after the host changes track, still merge transport from guests but drop
-    // queue / index / songId so a stale full payload cannot overwrite the new host state (was causing
-    // permanent desync: joiner stayed on old track while server truth regressed).
-    let incomingForMerge: Record<string, unknown> = incoming;
+    // Shared control: a guest payload that moves the track but was built before the host's own track
+    // change must not overwrite the new host state (was causing permanent desync: joiner stayed on old
+    // track while server truth regressed).
     if (!isHost && room.permissions.sharedControl) {
       const idxIn = incoming.queueIndex;
       const sidIn = incoming.songId;
       const guestMovesTrack =
         (idxIn !== undefined && idxIn !== prev.queueIndex) ||
         (sidIn !== undefined && sidIn !== prev.songId);
-      const hostChangedAt = room.lastHostTrackChangeAt ?? 0;
-      if (guestMovesTrack && Date.now() - hostChangedAt < 2000) {
-        incomingForMerge = {};
-        if (typeof incoming.isPlaying === 'boolean')
-          incomingForMerge.isPlaying = incoming.isPlaying;
-        if (
-          typeof incoming.currentTime === 'number' &&
-          Number.isFinite(incoming.currentTime)
-        ) {
-          incomingForMerge.currentTime = incoming.currentTime;
-        }
-        if (typeof incoming.repeatMode === 'string')
-          incomingForMerge.repeatMode = incoming.repeatMode;
+      // Stale = built before the guest saw the host's track change. Apps that send `baseSeq` (the last
+      // `playbackSeq` they applied) say so exactly. Older builds are guessed by time, which also throws
+      // away a real skip made within 2 s of the host's change.
+      const stale =
+        typeof incoming.baseSeq === 'number'
+          ? incoming.baseSeq < (room.lastHostTrackChangeSeq ?? 0)
+          : Date.now() - (room.lastHostTrackChangeAt ?? 0) < 2000;
+      if (guestMovesTrack && stale) {
+        // Nothing in it can be merged: its position and play/pause belong to another track, and merging
+        // them moved the host's new song to that position. Put the guest back on the room's track.
+        socket.emit('playback_state_updated', livePlaybackState(prev));
+        return;
       }
     }
 
     const nextSeq = (prev.playbackSeq ?? 0) + 1;
-    const mergedBody = mergePlaybackSelective(prev, incomingForMerge);
-    // Not when fields were stripped above: that guest needs the echo to get back onto the host's track.
-    if (!isHost && incomingForMerge === incoming && isGuestEcho(prev, mergedBody)) return;
+    const mergedBody = mergePlaybackSelective(prev, incoming);
+    if (!isHost && isGuestEcho(prev, mergedBody)) return;
     room.playbackState = {
       ...mergedBody,
       updatedAt: Date.now(),
@@ -796,6 +795,7 @@ io.on('connection', (socket: Socket) => {
       const sidChanged = merged.songId !== prev.songId;
       if (idxChanged || sidChanged) {
         room.lastHostTrackChangeAt = Date.now();
+        room.lastHostTrackChangeSeq = nextSeq;
       }
     }
 
